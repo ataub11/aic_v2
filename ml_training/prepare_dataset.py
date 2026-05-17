@@ -92,6 +92,29 @@ def _blue_cage_detect(img: np.ndarray) -> tuple[int, int, int, int] | None:
     return (cx, cy, bw_c + 20, bh_c + 20)
 
 
+def _detect_green_leds(img: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Find SFP cage bbox from green LED/module indicators in frontal images."""
+    h, w = img.shape[:2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    green = cv2.inRange(hsv, (30, 30, 30), (95, 255, 255))
+    cnts, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if 20 < area < 8000:
+            bx, by, bw_c, bh_c = cv2.boundingRect(c)
+            candidates.append((bx, by, bx + bw_c, by + bh_c))
+    if not candidates:
+        return None
+    x1 = max(0, min(p[0] for p in candidates) - 90)
+    y1 = max(0, min(p[1] for p in candidates) - 25)
+    x2 = min(w, max(p[2] for p in candidates) + 90)
+    y2 = min(h, max(p[3] for p in candidates) + 25)
+    if (x2 - x1) < 30 or (y2 - y1) < 10:
+        return None
+    return (x1, y1, x2, y2)
+
+
 def _letterbox(img: np.ndarray, size: int = 640) -> np.ndarray:
     """Resize to size×size with letterbox padding (no crop distortion)."""
     h, w = img.shape[:2]
@@ -123,19 +146,50 @@ def main() -> None:
     out = Path(args.out_dir)
     img_dir = out / "images"
     lbl_dir = out / "labels"
+    # Frontal-view images that need manual annotation go here (no auto-label possible)
+    unlabeled_dir = Path(__file__).parent / "raw_images" / "unlabeled"
     img_dir.mkdir(parents=True, exist_ok=True)
     lbl_dir.mkdir(parents=True, exist_ok=True)
+    unlabeled_dir.mkdir(parents=True, exist_ok=True)
 
     # Find all SFP raw images (exclude SC, left/right arm views)
     raws = sorted(src.glob("*_sfp_*_1_raw.png"))
-    # Only process images where the NIC card is likely visible (not arm views)
-    # Heuristic: skip "left" and "right" suffix views which tend to show the arm
     raws = [p for p in raws if "sfp_left" not in p.name and "sfp_right" not in p.name]
 
-    n_labeled, n_skipped = 0, 0
+    n_labeled, n_skipped, n_unlabeled = 0, 0, 0
     for raw_path in raws:
         img = cv2.imread(str(raw_path))
         if img is None:
+            continue
+
+        # Frontal (center_center) images: use green-LED detector; stage if it fails
+        if "center_center" in raw_path.name:
+            lb_img, scale, pad_x, pad_y = _letterbox(img, 640)
+            det = _detect_green_leds(img)
+            stem = raw_path.stem
+            if det is not None:
+                x1, y1, x2, y2 = det
+                lx1 = int(x1 * scale + pad_x)
+                ly1 = int(y1 * scale + pad_y)
+                lx2 = int(x2 * scale + pad_x)
+                ly2 = int(y2 * scale + pad_y)
+                lcx = (lx1 + lx2) / 2
+                lcy = (ly1 + ly2) / 2
+                lbw = lx2 - lx1
+                lbh = ly2 - ly1
+                cv2.imwrite(str(img_dir / f"{stem}.png"), lb_img)
+                with open(lbl_dir / f"{stem}.txt", "w") as f:
+                    f.write(_yolo_label(int(lcx), int(lcy), lbw, lbh, 640, 640))
+                print(f"  OK  (green-LED frontal): {raw_path.name}")
+                n_labeled += 1
+            else:
+                dest = unlabeled_dir / raw_path.name
+                if not dest.exists():
+                    cv2.imwrite(str(dest), lb_img)
+                    print(f"  STAGED (manual label needed): {raw_path.name}")
+                    n_unlabeled += 1
+                else:
+                    print(f"  ALREADY STAGED: {raw_path.name}")
             continue
 
         det = _blue_cage_detect(img)
@@ -147,10 +201,8 @@ def main() -> None:
         cx, cy, bw, bh = det
         h, w = img.shape[:2]
 
-        # Letterbox to 640×640
         lb_img, scale, pad_x, pad_y = _letterbox(img, 640)
 
-        # Transform annotation coords into letterboxed space
         lx = int(cx * scale + pad_x)
         ly = int(cy * scale + pad_y)
         lw = int(bw * scale)
@@ -174,9 +226,10 @@ def main() -> None:
         "nc: 1\n"
         "names: ['sfp_cage']\n"
     )
-    print(f"\nDataset: {n_labeled} labeled, {n_skipped} skipped")
-    print(f"Config:  {yaml_path}")
-    print(f"Images:  {img_dir}")
+    print(f"\nAuto-labeled:  {n_labeled}")
+    print(f"Staged (manual needed): {n_unlabeled}  →  {unlabeled_dir}")
+    print(f"Skipped (no cage):      {n_skipped}")
+    print(f"Dataset config: {yaml_path}")
 
 
 if __name__ == "__main__":

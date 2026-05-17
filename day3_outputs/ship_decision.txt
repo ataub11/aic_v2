@@ -1,0 +1,21 @@
+# AIC Ship Decision Tracker
+# Format: date | policy | seeds | mean | SE | mean-SE | decision
+
+# Day 2 (May 10 2026) — ANT v1 baseline
+# yesterday.mean = ??? (run: python seed_sweep.py --policy aic_example_policies.ros.ANT --seeds 5 --output day3_outputs/ant_baseline_5seed.csv)
+day2_baseline = PENDING
+
+# Day 3 (May 11 2026) — ANT v2 sweep
+#
+# To run the Day 3 baseline:
+#   ./run_sweep.sh 5 ant_day3_baseline
+#
+# NOTE: Day 3 baseline run pending — execute before 14:00 PST
+#
+day3_mean_minus_se = ???
+day3_decision = PENDING
+
+# Day 3 (May 11 2026) ship gate status
+# T1 audit: PENDING
+# Baseline (yesterday.mean): PENDING
+# Decision: HOLD pending T1 sign-off and baseline

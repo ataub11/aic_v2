@@ -434,9 +434,11 @@ def _load_sfp_onnx() -> "object | None":
             try:
                 import onnxruntime as ort  # type: ignore[import]
                 _sfp_onnx_session = ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
+                print(f"[vision_utils] _load_sfp_onnx: loaded {p}", flush=True)
                 _log.info("_load_sfp_onnx: loaded model %s", p)
                 return _sfp_onnx_session
             except Exception as exc:
+                print(f"[vision_utils] _load_sfp_onnx: FAILED {p}: {exc}", flush=True)
                 _log.warning("_load_sfp_onnx: failed to load %s: %s", p, exc)
     return None
 
@@ -470,6 +472,8 @@ def _detect_sfp_onnx(
         if preds.shape[0] == 5:
             preds = preds.T  # (N, 5)
 
+        # YOLOv8n ONNX outputs xc,yc in the 640-pixel input space (not normalised 0-1).
+        # Scale back to original image pixels by multiplying by (orig/640) only.
         scale_x = w / inp_size
         scale_y = h / inp_size
         best_conf, best_cx, best_cy = 0.0, 0, 0
@@ -477,14 +481,15 @@ def _detect_sfp_onnx(
             xc, yc, bw, bh, conf = det[:5]
             if conf < 0.45:
                 continue
-            cx_px = int(xc * inp_size * scale_x)
-            cy_px = int(yc * inp_size * scale_y)
+            cx_px = int(xc * scale_x)
+            cy_px = int(yc * scale_y)
             if cy_px >= upper_y:
                 continue
             if conf > best_conf:
                 best_conf, best_cx, best_cy = conf, cx_px, cy_px
 
         if best_conf >= 0.45:
+            print(f"[vision_utils] _detect_sfp_onnx: pick=({best_cx},{best_cy}) conf={best_conf:.3f}", flush=True)
             _log.info(
                 "_detect_sfp_onnx: pick=(%d,%d) conf=%.3f",
                 best_cx, best_cy, best_conf,
@@ -568,6 +573,13 @@ def _detect_sfp_cage_blue(
         return None
     cx = int(xs.mean()) + bx
     cy = int(ys.mean()) + by
+
+    # Return the cage centroid directly.  The cage body IS on the NIC card and
+    # backprojects to a 3D point ~30-63 px from the actual port aperture.
+    # _attempt_insertion()'s spiral search covers up to 60 mm radius — enough
+    # to reach the port from the cage centroid at any expected working distance.
+    # Proportional offsets (previously tried) were not robust to varying cage
+    # position in the frame and introduced false positives further from the port.
     _log.info(
         "_detect_sfp_cage_blue: cage pick=(%d,%d) score=%.1f n_blue_px=%d",
         cx, cy, best_score, len(xs),
@@ -645,10 +657,9 @@ def _detect_sfp(img: np.ndarray, debug_tag: str = "") -> tuple[int, int] | None:
     h_img, w_img = img.shape[:2]
     _EDGE_MARGIN_X = int(0.12 * w_img)
     _EDGE_MARGIN_Y = int(0.12 * h_img)
-    # NIC card status LEDs appear at ~rows 45-55% depending on rail position.
-    # The SFP plug LEDs (held by gripper) appear at rows >60-70% and are
-    # excluded by this threshold. 55% includes NIC card LEDs while still
-    # excluding plug LEDs. Prior 40% was too tight and missed real NIC LEDs.
+    # _UPPER_REGION_Y: hard ceiling for LED candidates, aperture contours, and
+    # blue-cage fallback.  55% keeps the SFP cage (y≈40-44% of frame in oblique
+    # view) and NIC card LEDs (y≈45-50% in frontal view) in scope.
     _UPPER_REGION_Y = int(0.55 * h_img)
 
     # ------------------------------------------------------------------
@@ -656,8 +667,10 @@ def _detect_sfp(img: np.ndarray, debug_tag: str = "") -> tuple[int, int] | None:
     # ------------------------------------------------------------------
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     # OpenCV H range 0-179; green LEDs: ~H 35-85, high saturation.
-    # V lowered to 30 to catch dark olive-green pixels (sim renders LEDs dim).
-    green_mask = cv2.inRange(hsv, (35, 60, 30), (85, 255, 255))
+    # Option 1: raised S floor 60→120, V floor 30→60 to reject low-saturation
+    # green reflections from the robot arm / SFP plug assembly visible in the
+    # frontal camera.  NIC card SFP LEDs have S≈200 and are unaffected.
+    green_mask = cv2.inRange(hsv, (35, 120, 60), (85, 255, 255))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
 
@@ -679,7 +692,7 @@ def _detect_sfp(img: np.ndarray, debug_tag: str = "") -> tuple[int, int] | None:
             continue
         cx = M["m10"] / M["m00"]
         cy = M["m01"] / M["m00"]
-        # Restrict to upper region so lower-frame plug LEDs are excluded
+        # Restrict to upper region so lower-frame plug LEDs are excluded.
         if not (_EDGE_MARGIN_X <= cx <= w_img - _EDGE_MARGIN_X and
                 _EDGE_MARGIN_Y <= cy <= _UPPER_REGION_Y):
             continue
@@ -690,9 +703,14 @@ def _detect_sfp(img: np.ndarray, debug_tag: str = "") -> tuple[int, int] | None:
     if led_candidates:
         led_candidates.sort(key=lambda x: x[2], reverse=True)
         top = led_candidates[:2]
-        mean_cx = int(round(sum(c[0] for c in top) / len(top)))
-        mean_cy = int(round(sum(c[1] for c in top) / len(top)))
-        led_guide = (mean_cx, mean_cy)
+        # Fix A: when two widely-separated LEDs are visible (two SFP slots),
+        # averaging lands mid-slot ~40-50 mm from either port — use the LED
+        # nearest to the horizontal image centre instead.
+        if len(top) == 2 and abs(top[0][0] - top[1][0]) > 50:
+            best_led = min(top, key=lambda c: abs(c[0] - w_img // 2))
+        else:
+            best_led = top[0]
+        led_guide = (best_led[0], best_led[1])
         _log.info(
             "_detect_sfp: LED guide=%s (n_leds=%d, areas=%s) — used for localisation only",
             led_guide, len(top), [round(c[2]) for c in top],
@@ -750,9 +768,17 @@ def _detect_sfp(img: np.ndarray, debug_tag: str = "") -> tuple[int, int] | None:
         # Use minAreaRect area — correct metric that rejects thin diagonal edges
         rect_area = rw * rh
 
-        # Spatial gate: inside edge margins AND inside upper region
+        # Spatial gate: inside edge margins AND inside upper region.
+        # Fix B: when an LED anchor exists, extend the upper gate below the LED
+        # so the port aperture (which can sit 150-400 px below the LED in the
+        # frontal camera at working distance) is not excluded by the hard 55%
+        # cutoff.  Without LED anchor the strict _UPPER_REGION_Y is kept.
+        _upper_gate = (
+            min(int(0.72 * h_img), led_guide[1] + 400)
+            if led_guide is not None else _UPPER_REGION_Y
+        )
         in_spatial = (_EDGE_MARGIN_X <= cx <= w_img - _EDGE_MARGIN_X and
-                      _EDGE_MARGIN_Y <= cy <= _UPPER_REGION_Y)
+                      _EDGE_MARGIN_Y <= cy <= _upper_gate)
         if not in_spatial:
             _ann_items.append((box, (80, 80, 80), None))
             continue
@@ -843,6 +869,14 @@ def _detect_sfp(img: np.ndarray, debug_tag: str = "") -> tuple[int, int] | None:
                     "_detect_sfp: no near or far candidates — using LED_GUIDE %s",
                     best_centroid,
                 )
+        # ONNX override within the LED path: trained specifically on oblique prepass
+        # images so it reliably outperforms the aperture contour picker there.
+        # At hover distance the geometry differs enough that confidence stays below
+        # 0.45, so this naturally stays silent during the visual servo phase.
+        onnx_pick = _detect_sfp_onnx(img, _UPPER_REGION_Y)
+        if onnx_pick is not None:
+            best_centroid = onnx_pick
+            _log.info("_detect_sfp: ONNX override (LED path) pick=%s", onnx_pick)
     else:
         # No green LED found — run ML/color fallback chain.
         # Priority: ONNX detector → blue cage color → template match → None.

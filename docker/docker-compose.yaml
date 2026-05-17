@@ -13,12 +13,14 @@ services:
     environment:
       AIC_EVAL_PASSWD: CHANGE_IN_PROD
       AIC_MODEL_PASSWD: CHANGE_IN_PROD
-      # AIC_ENABLE_ACL: true
+      AIC_ENABLE_ACL: "true"
   model:
-    image: my-solution:v1
+    image: my-solution:run28
     build:
-      dockerfile: docker/aic_model/Dockerfile
+      dockerfile: docker/ant_policy_node/Dockerfile
       context: ..
+      args:
+        BUILD_VERSION: ${BUILD_VERSION:-unknown}
     gpus: all
     networks:
       - default
@@ -26,8 +28,9 @@ services:
       RMW_IMPLEMENTATION: rmw_zenoh_cpp
       ZENOH_ROUTER_CHECK_ATTEMPTS: -1
       AIC_ROUTER_ADDR: eval:7447
+      AIC_MODEL_ROUTER_ADDR: eval:7447
       AIC_MODEL_PASSWD: CHANGE_IN_PROD
-      # AIC_ENABLE_ACL: true
+      AIC_ENABLE_ACL: "true"
 networks:
   default:
     internal: true

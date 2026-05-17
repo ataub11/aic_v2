@@ -1,0 +1,5 @@
+path: /home/ataub/Repos/aic_v2/ml_training/dataset
+train: images
+val: images
+nc: 1
+names: ['sfp_cage']
